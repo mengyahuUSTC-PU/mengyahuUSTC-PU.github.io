@@ -42,7 +42,14 @@ for f in sorted(glob.glob('automation/data/dist/*.json')):
     cat "$PREV"
   fi
 } | /home/mia/bin/claude-pipe -p --output-format text --model fable --fallback-model opus \
-  | "$PY" automation/scripts/split_output.py json > "$OUT"
+  | "$PY" automation/scripts/split_output.py json > "$OUT" || true
+
+# Only a real review goes out (see weekly_report.sh, December 2026).
+if ! head -1 "$OUT" | grep -q "^# 月度复盘"; then
+  "$PY" automation/scripts/discord_notify.py "🚨 $MONTH 月度复盘没生成出来，模型返回：$(head -c 160 "$OUT" | tr '\n' ' ')"
+  rm -f "$OUT"
+  exit 1
+fi
 [ "${DRY_RUN:-0}" = "1" ] && { echo "dry run: $OUT"; exit 0; }
 
 git add "$REPORTS/monthly-$MONTH.md"

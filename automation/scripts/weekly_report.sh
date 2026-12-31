@@ -30,7 +30,15 @@ for f in sorted(glob.glob('automation/data/dist/*.json')):
     cat "$PREV"
   fi
 } | /home/mia/bin/claude-pipe -p --output-format text --model fable --fallback-model opus \
-  | "$PY" automation/scripts/split_output.py json > "$REPORTS/$DATE.md"
+  | "$PY" automation/scripts/split_output.py json > "$REPORTS/$DATE.md" || true
+
+# Only a real report goes out. In December 2026 three weekly emails carried
+# nothing but "Failed to authenticate", and Discord called them generated.
+if ! head -1 "$REPORTS/$DATE.md" | grep -q "^# 周报"; then
+  "$PY" automation/scripts/discord_notify.py "🚨 本周周报没生成出来（$DATE），模型返回：$(head -c 160 "$REPORTS/$DATE.md" | tr '\n' ' ')"
+  rm -f "$REPORTS/$DATE.md"
+  exit 1
+fi
 
 git add "$REPORTS/$DATE.md"
 git -c user.name="$(git config user.name)" commit -q -m "Weekly report $DATE" || true
