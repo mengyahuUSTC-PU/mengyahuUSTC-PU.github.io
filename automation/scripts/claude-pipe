@@ -24,6 +24,13 @@ allowance). It changes three things about each call:
    (the owner is weighing Max 5x against Pro, and Pro has no Fable). Delete
    the file to go back.
 
+5. Auth: a one-year token from `claude setup-token` (2026-12-31) lives in
+   /home/mia/.config/claude-oauth-token and is passed to every call as
+   CLAUDE_CODE_OAUTH_TOKEN. The /login session expired every 30 days (four
+   times by December). If the token is refused, the call is retried on the
+   /login credentials, with a Discord note. Renew with `claude setup-token`
+   before 2027-12-31; auth_check.sh starts reminding 30 days ahead.
+
 The installed copy is /home/mia/bin/claude-pipe: PR-revision runs check out
 older branches, where this file may not exist. After editing, run
     install -m 755 automation/scripts/claude-pipe /home/mia/bin/claude-pipe
@@ -31,6 +38,7 @@ older branches, where this file may not exist. After editing, run
 
 import ctypes
 import json
+import os
 import re
 import signal
 import subprocess
@@ -43,6 +51,9 @@ LIMIT = re.compile(r"hit your [^\n]{0,40}limit|usage limit|limit reached|limit �
 NOTE_STAMP = Path("/tmp/claude-pipe-limit-note")
 NOTE_EVERY = 6 * 3600
 MODEL_MAP = Path("/home/mia/.config/claude-pipe.json")
+TOKEN_FILE = Path("/home/mia/.config/claude-oauth-token")
+AUTH_ERR = re.compile(r"invalid bearer|failed to authenticate|oauth|authentication_error|\b401\b", re.I)
+AUTH_STAMP = Path("/tmp/claude-pipe-auth-note")
 NOTIFY = ["/home/mia/site/automation/.venv/bin/python",
           "/home/mia/site/automation/scripts/discord_notify.py"]
 
@@ -67,13 +78,33 @@ NO_TOOLS = ("This session has no tools. Work only from the text you are given, "
             "and answer directly.")
 
 
-def run(args, stdin):
+def _token():
+    try:
+        return TOKEN_FILE.read_text().strip() or None
+    except OSError:
+        return None
+
+
+def run(args, stdin, use_token=True):
+    env = os.environ.copy()
+    token = _token() if use_token else None
+    if token:
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+    else:
+        env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
     tools = granted_tools(args)
     # Without this line a model asked to check something may emit a call to a
     # tool that does not exist, and the CLI fails the whole run.
     extra = [] if tools else ["--append-system-prompt", NO_TOOLS]
     cmd = [REAL, *args, *extra, "--strict-mcp-config", "--tools", *(tools or [""])]
-    return subprocess.run(cmd, input=stdin, capture_output=True, preexec_fn=_die_with_parent)
+    return subprocess.run(cmd, input=stdin, capture_output=True, env=env,
+                          preexec_fn=_die_with_parent)
+
+
+def auth_failed(p):
+    if p.returncode == 0 and len(p.stdout) > 600:
+        return False  # a real answer; it may well mention OAuth
+    return bool(AUTH_ERR.search((p.stdout + p.stderr).decode("utf-8", "replace")))
 
 
 def limit_text(p):
@@ -115,13 +146,13 @@ def mapped(args):
     return args
 
 
-def note(message):
+def note(message, stamp=NOTE_STAMP):
     try:
-        if time.time() - NOTE_STAMP.stat().st_mtime < NOTE_EVERY:
+        if time.time() - stamp.stat().st_mtime < NOTE_EVERY:
             return
     except FileNotFoundError:
         pass
-    NOTE_STAMP.touch()
+    stamp.touch()
     subprocess.run([*NOTIFY, message], capture_output=True, timeout=60)
 
 
@@ -129,6 +160,10 @@ def main():
     args = mapped(sys.argv[1:])
     stdin = sys.stdin.buffer.read() if not sys.stdin.isatty() else None
     p = run(args, stdin)
+    if _token() and auth_failed(p):
+        note("⚠️ VM 上的 Claude 长期令牌被拒，管线临时退回普通登录。来找 Claude Code 说「VM 令牌被拒」。",
+             stamp=AUTH_STAMP)
+        p = run(args, stdin, use_token=False)
     hit = limit_text(p)
     model = args[args.index("--model") + 1] if "--model" in args[:-1] else ""
     if hit and model == "fable":
